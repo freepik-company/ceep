@@ -1,0 +1,99 @@
+# WasmPlugin sample for ceep (Cookie Encryptor for Envoy Plugin).
+#
+# The plugin intercepts HTTP requests handled by oauth2-proxy, reads the header
+# specified in header_to_encrypt_name (set by oauth2-proxy after successful auth),
+# encrypts it with AES-256-CBC and injects the result as a Set-Cookie header in
+# the response so Akamai can read it on subsequent requests.
+#
+# Prerequisites:
+#   - The target pods must have sidecar.istio.io/inject: "true"
+#   - OCI image published (see: make docker-buildx IMG=ghcr.io/freepik-company/ceep:v0.1.0)
+#   - A K8s Secret named "ceep-encryption-key" must exist with a "value" key
+#     containing a raw 32-byte AES-256 key (see: make gen-key)
+#
+# Domain matching rules for cookie_domains:
+#   - "*.example.com"  matches any subdomain        → Cookie Domain: .example.com
+#   - "example.com"    matches exactly              → Cookie Domain: example.com
+#   - "something.example.com"  matches exactly      → Cookie Domain: something.example.com
+#
+# Akamai decryption:
+#   - Algorithm  : AES-256-CBC
+#   - Key        : same raw 32-byte key
+#   - IV         : random (prepended to cookie) or fixed (shared, set via ENCRYPTION_IV)
+#   - Ciphertext : base64-decoded cookie value (without IV prefix when using fixed IV)
+#   - Padding    : PKCS#7
+#
+# IV modes (pluginConfig.iv_mode):
+#   - "random" (default): a random 16-byte IV is generated per request and
+#     prepended to the ciphertext: base64(IV || ciphertext).
+#   - "fixed": ENCRYPTION_IV env var must be set (exactly 16 bytes). The IV is
+#     NOT included in the output: base64(ciphertext). Both sides share the IV.
+
+---
+# Option A: Random IV (default). Only ENCRYPTION_KEY is required.
+# iv_mode is "random" by default, so it can be omitted.
+apiVersion: extensions.istio.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: ceep
+  namespace: gateway
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: gateway
+
+  url: oci://ghcr.io/freepik-company/ceep:latest
+  imagePullPolicy: IfNotPresent
+
+  type: HTTP
+  phase: STATS
+
+  vmConfig:
+    env:
+      - name: ENCRYPTION_KEY
+        valueFrom: HOST
+
+  pluginConfig:
+    cookie_name: "_extauth_signed_email"
+    cookie_domains:
+      - domain: "*.example.com"
+        wildcard_matches_base: true
+      - domain: "*.example.com"
+      - domain: "example.com"
+    header_to_encrypt_name: "x-auth-request-email"
+
+---
+# Option B: Fixed IV. Set iv_mode to "fixed" and provide ENCRYPTION_IV.
+# The IV is NOT included in the cookie output — both sides must share it.
+apiVersion: extensions.istio.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: ceep
+  namespace: gateway
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: gateway
+
+  url: oci://ghcr.io/freepik-company/ceep:latest
+  imagePullPolicy: IfNotPresent
+
+  type: HTTP
+  phase: STATS
+
+  vmConfig:
+    env:
+      - name: ENCRYPTION_KEY
+        valueFrom: HOST
+      - name: ENCRYPTION_IV
+        valueFrom: HOST
+
+  pluginConfig:
+    iv_mode: "fixed"
+    cookie_name: "_extauth_signed_email"
+    cookie_domains:
+      - domain: "*.example.com"
+        wildcard_matches_base: true
+      - domain: "*.example.com"
+      - domain: "example.com"
+    header_to_encrypt_name: "x-auth-request-email"
