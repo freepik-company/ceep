@@ -19,18 +19,23 @@
 # Akamai decryption:
 #   - Algorithm  : AES-256-CBC
 #   - Key        : same raw 32-byte key
-#   - IV         : random (prepended to cookie) or fixed (shared, set via ENCRYPTION_IV)
+#   - IV         : random (prepended to cookie) or fixed (shared, set via CEEP_ENCRYPTION_IV)
 #   - Ciphertext : base64-decoded cookie value (without IV prefix when using fixed IV)
 #   - Padding    : PKCS#7
 #
 # IV modes (pluginConfig.iv_mode):
 #   - "random" (default): a random 16-byte IV is generated per request and
 #     prepended to the ciphertext: base64(IV || ciphertext).
-#   - "fixed": ENCRYPTION_IV env var must be set (exactly 16 bytes). The IV is
+#   - "fixed": CEEP_ENCRYPTION_IV env var must be set (exactly 16 bytes). The IV is
 #     NOT included in the output: base64(ciphertext). Both sides share the IV.
+#
+# Static cookie mode (pluginConfig.set_static_cookie_value):
+#   - When true, the cookie value is taken directly from the CEEP_STATIC_COOKIE_VALUE
+#     environment variable without any encryption. No CEEP_ENCRYPTION_KEY or CEEP_ENCRYPTION_IV
+#     is required.
 
 ---
-# Option A: Random IV (default). Only ENCRYPTION_KEY is required.
+# Option A: Random IV (default). Only CEEP_ENCRYPTION_KEY is required.
 # iv_mode is "random" by default, so it can be omitted.
 apiVersion: extensions.istio.io/v1alpha1
 kind: WasmPlugin
@@ -50,7 +55,7 @@ spec:
 
   vmConfig:
     env:
-      - name: ENCRYPTION_KEY
+      - name: CEEP_ENCRYPTION_KEY
         valueFrom: HOST
 
   pluginConfig:
@@ -83,14 +88,45 @@ spec:
 
   vmConfig:
     env:
-      - name: ENCRYPTION_KEY
+      - name: CEEP_ENCRYPTION_KEY
         valueFrom: HOST
-      - name: ENCRYPTION_IV
+      - name: CEEP_ENCRYPTION_IV
         valueFrom: HOST
 
   pluginConfig:
     iv_mode: "fixed"
     cookie_name: "_extauth_signed_email"
+    cookie_domains:
+      - domain: "*.example.com"
+        wildcard_matches_base: true
+      - domain: "*.example.com"
+      - domain: "example.com"
+    header_to_encrypt_name: "x-auth-request-email"
+---
+# Option C: Fixed cookie value. Set set_static_cookie_value to "true" and provide CEEP_STATIC_COOKIE_VALUE.
+apiVersion: extensions.istio.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: ceep
+  namespace: gateway
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: gateway
+
+  url: oci://ghcr.io/freepik-company/ceep:latest
+  imagePullPolicy: IfNotPresent
+
+  type: HTTP
+  phase: STATS
+
+  vmConfig:
+    env:
+      - name: CEEP_STATIC_COOKIE_VALUE
+        valueFrom: HOST
+  pluginConfig:
+    set_static_cookie_value: true
+    cookie_name: "_extauth_hint"
     cookie_domains:
       - domain: "*.example.com"
         wildcard_matches_base: true

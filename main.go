@@ -7,9 +7,10 @@
 // injected at runtime by Istio from a Kubernetes Secret (WasmPlugin.vmConfig.env),
 // so the key never appears in any YAML file committed to the repository.
 //
-// Encrypted cookie format:
+// Cookie value modes:
 //   - Random IV (default): base64(IV[16 bytes] || AES-256-CBC(email))
 //   - Fixed IV (ENCRYPTION_IV set): base64(AES-256-CBC(email))
+//   - Static value (set_static_cookie_value: true): CEEP_STATIC_COOKIE_VALUE env var used as-is
 //
 // Ref: https://github.com/tetratelabs/proxy-wasm-go-sdk/blob/main/examples/http_headers/
 
@@ -30,12 +31,17 @@ const (
 
 	// EnvEncryptionKey is the environment variable holding the AES-256 key.
 	// Injected by WasmPlugin.vmConfig.env from a Kubernetes Secret.
-	EnvEncryptionKey = "ENCRYPTION_KEY"
+	EnvEncryptionKey = "CEEP_ENCRYPTION_KEY"
 
 	// EnvEncryptionIV is the optional environment variable holding a fixed 16-byte IV.
 	// When set, the IV is NOT prepended to the ciphertext (both sides already know it).
 	// When unset, a random IV is generated per request and prepended to the output.
-	EnvEncryptionIV = "ENCRYPTION_IV"
+	EnvEncryptionIV = "CEEP_ENCRYPTION_IV"
+
+	// EnvStaticCookieValue is the environment variable holding a fixed cookie value.
+	// When set_static_cookie_value is true, this value is used directly as the cookie
+	// value without any encryption.
+	EnvStaticCookieValue = "CEEP_STATIC_COOKIE_VALUE"
 )
 
 func main() {
@@ -76,6 +82,14 @@ type pluginContext struct {
 	// ivMode is "random" or "fixed".
 	ivMode string
 
+	// setStaticCookieValue indicates whether to use a fixed cookie value from env
+	// instead of encrypting the header value dynamically.
+	setStaticCookieValue bool
+
+	// staticCookieValue is the fixed value to use as the cookie value
+	// when setStaticCookieValue is true.
+	staticCookieValue string
+
 	// cookieName is the name of the Set-Cookie header to inject.
 	cookieName string
 
@@ -89,21 +103,6 @@ type pluginContext struct {
 // OnPluginStart implements types.PluginContext.
 func (p *pluginContext) OnPluginStart(pluginConfigurationSize int) types.OnPluginStartStatus {
 	proxywasm.LogCritical("loading plugin config")
-
-	// Read the AES-256 encryption key from env var (injected from a Kubernetes Secret).
-	// This keeps the key out of any YAML file in the repository.
-	encryptionKey := os.Getenv(EnvEncryptionKey)
-	if encryptionKey == "" {
-		proxywasm.LogCriticalf("%s environment variable is required but not set", EnvEncryptionKey)
-		return types.OnPluginStartStatusFailed
-	}
-
-	if len(encryptionKey) != 32 {
-		proxywasm.LogCriticalf("%s must decode to exactly 32 bytes for AES-256, got %d", EnvEncryptionKey, len(encryptionKey))
-		return types.OnPluginStartStatusOK
-	}
-
-	p.encryptionKey = []byte(encryptionKey)
 
 	// Read optional cookie settings from pluginConfig (non-sensitive).
 	// Defaults are used when pluginConfig is absent or fields are empty.
@@ -139,6 +138,34 @@ func (p *pluginContext) OnPluginStart(pluginConfigurationSize int) types.OnPlugi
 	if v := gjson.Get(string(data), "header_to_encrypt_name").Str; v != "" {
 		p.headerToEncryptName = v
 	}
+
+	p.setStaticCookieValue = gjson.Get(string(data), "set_static_cookie_value").Bool()
+
+	if p.setStaticCookieValue {
+		staticValue := os.Getenv(EnvStaticCookieValue)
+		if staticValue == "" {
+			proxywasm.LogCriticalf("%s environment variable is required when set_static_cookie_value is true", EnvStaticCookieValue)
+			return types.OnPluginStartStatusFailed
+		}
+		p.staticCookieValue = staticValue
+		proxywasm.LogDebugf("plugin configured: cookie_name=%s cookie_domains=%v header_to_encrypt_name=%s set_static_cookie_value=true", p.cookieName, p.cookieDomains, p.headerToEncryptName)
+		return types.OnPluginStartStatusOK
+	}
+
+	// Read the AES-256 encryption key from env var (injected from a Kubernetes Secret).
+	// This keeps the key out of any YAML file in the repository.
+	encryptionKey := os.Getenv(EnvEncryptionKey)
+	if encryptionKey == "" {
+		proxywasm.LogCriticalf("%s environment variable is required but not set", EnvEncryptionKey)
+		return types.OnPluginStartStatusFailed
+	}
+
+	if len(encryptionKey) != 32 {
+		proxywasm.LogCriticalf("%s must decode to exactly 32 bytes for AES-256, got %d", EnvEncryptionKey, len(encryptionKey))
+		return types.OnPluginStartStatusOK
+	}
+
+	p.encryptionKey = []byte(encryptionKey)
 
 	p.ivMode = "random"
 	if v := gjson.Get(string(data), "iv_mode").Str; v != "" {
@@ -180,6 +207,12 @@ type httpContext struct {
 	// ivMode is "random" or "fixed".
 	ivMode string
 
+	// setStaticCookieValue indicates whether to use a fixed cookie value from env.
+	setStaticCookieValue bool
+
+	// staticCookieValue is the fixed value to use as the cookie value.
+	staticCookieValue string
+
 	// cookieName is the name of the Set-Cookie header to inject.
 	cookieName string
 
@@ -199,13 +232,15 @@ type httpContext struct {
 // NewHttpContext implements types.PluginContext.
 func (p *pluginContext) NewHttpContext(contextID uint32) types.HttpContext {
 	return &httpContext{
-		contextID:           contextID,
-		encryptionKey:       p.encryptionKey,
-		encryptionIV:        p.encryptionIV,
-		ivMode:              p.ivMode,
-		cookieName:          p.cookieName,
-		cookieDomains:       p.cookieDomains,
-		headerToEncryptName: p.headerToEncryptName,
+		contextID:            contextID,
+		encryptionKey:        p.encryptionKey,
+		encryptionIV:         p.encryptionIV,
+		ivMode:               p.ivMode,
+		setStaticCookieValue: p.setStaticCookieValue,
+		staticCookieValue:    p.staticCookieValue,
+		cookieName:           p.cookieName,
+		cookieDomains:        p.cookieDomains,
+		headerToEncryptName:  p.headerToEncryptName,
 	}
 }
 
@@ -237,6 +272,12 @@ func (h *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) typ
 	cookieDomain := matchDomain(authority, h.cookieDomains)
 	if cookieDomain == "" {
 		proxywasm.LogCriticalf("Authority %s not in cookie domains, skipping encryption", authority)
+		return types.ActionContinue
+	}
+
+	if h.setStaticCookieValue {
+		h.encryptedHeaderValue = h.staticCookieValue
+		h.authority = cookieDomain
 		return types.ActionContinue
 	}
 
