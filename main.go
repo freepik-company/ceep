@@ -273,6 +273,12 @@ func (h *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) typ
 		return types.ActionContinue
 	}
 
+	if h.setStaticCookieValue {
+		h.encryptedHeaderValue = h.staticCookieValue
+		h.authority = cookieDomain
+		return types.ActionContinue
+	}
+
 	encryptedHeaderValue, err := encryptAES256GCM(h.encryptionKey, headerValue)
 	if err != nil {
 		proxywasm.LogCriticalf("failed to encrypt email: %v", err)
