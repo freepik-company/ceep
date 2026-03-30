@@ -24,12 +24,9 @@ Module: `github.com/freepik-company/ceep`.
 
 ## Cookie value modes
 
-The plugin supports three modes for generating the cookie value:
+### Encrypted header (default)
 
-### Random IV (default)
-
-A random 16-byte IV is generated per request and prepended to the ciphertext.
-Only `CEEP_ENCRYPTION_KEY` is required.
+Requires `CEEP_ENCRYPTION_KEY` (32 raw bytes). Each request uses a **new random 12-byte nonce** prepended to the GCM ciphertext and tag.
 
 ```
 Set-Cookie: <cookie_name>=<base64(nonce[12] || AES-256-GCM(header_value))>; Path=/; Domain=<domain>; SameSite=Lax; HttpOnly; Secure
@@ -39,29 +36,24 @@ Set-Cookie: <cookie_name>=<base64(nonce[12] || AES-256-GCM(header_value))>; Path
 | --------- | ----------------------------------------------------------------------- |
 | Algorithm | AES-256-GCM (AEAD)                                                      |
 | Key size  | 32 bytes (raw, not base64)                                              |
-| Nonce     | Random 12 bytes, prepended to ciphertext (same layout as the former IV) |
-| Tag       | 16 bytes, appended by GCM and verified on decrypt (forgery fails Open)    |
+| Nonce     | Random 12 bytes, prepended to the sealed payload                         |
+| Tag       | 16 bytes, appended by GCM and verified on decrypt                        |
 | Encoding  | Standard base64 (RFC 4648)                                              |
 
-On Akamai, configure decryption with a **random nonce per cookie** (do not use `iv_mode: "fixed"`; it breaks semantic security).
+On Akamai (or any consumer), read the nonce from the first 12 bytes after base64 decode; do **not** use a fixed nonce/IV for all cookies — that would break semantic security.
 
 ### Decryption pseudocode (e.g. Akamai EdgeWorkers)
-
-Random IV:
 
 ```javascript
 const raw = atob(cookieValue); // base64-decode
 const nonce = raw.slice(0, 12);
 const sealed = raw.slice(12); // ciphertext || 16-byte tag
-const value = aes256gcmOpen(key, nonce, sealed); // must verify tag (authentication error on tampering)
+const value = aes256gcmOpen(key, nonce, sealed); // authentication error if tampered
 ```
 
-Fixed IV:
+### Static cookie value
 
-```javascript
-const payload = atob(cookieValue);
-const value = aes256cbcDecrypt(key, sharedIV, payload);
-```
+With `set_static_cookie_value: true` and `CEEP_STATIC_COOKIE_VALUE`, the cookie value is set from env with no encryption (see samples in `docs/samples/`).
 
 ---
 

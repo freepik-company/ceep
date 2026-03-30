@@ -3,7 +3,7 @@
 // _extauth_signed_email cookie so Akamai can use it to bypass rate-limit rules
 // for authenticated users.
 //
-// The AES-256 encryption key is loaded from the ENCRYPTION_KEY environment variable,
+// The AES-256 encryption key is loaded from the CEEP_ENCRYPTION_KEY environment variable,
 // injected at runtime by Istio from a Kubernetes Secret (WasmPlugin.vmConfig.env),
 // so the key never appears in any YAML file committed to the repository.
 //
@@ -30,11 +30,6 @@ const (
 	// EnvEncryptionKey is the environment variable holding the AES-256 key.
 	// Injected by WasmPlugin.vmConfig.env from a Kubernetes Secret.
 	EnvEncryptionKey = "CEEP_ENCRYPTION_KEY"
-
-	// EnvEncryptionIV is the optional environment variable holding a fixed 16-byte IV.
-	// When set, the IV is NOT prepended to the ciphertext (both sides already know it).
-	// When unset, a random IV is generated per request and prepended to the output.
-	EnvEncryptionIV = "CEEP_ENCRYPTION_IV"
 
 	// EnvStaticCookieValue is the environment variable holding a fixed cookie value.
 	// When set_static_cookie_value is true, this value is used directly as the cookie
@@ -71,14 +66,8 @@ type pluginContext struct {
 	// Following fields are configured during OnPluginStart.
 
 	// encryptionKey is the AES-256 key (exactly 32 bytes).
-	// Loaded from the ENCRYPTION_KEY environment variable.
+	// Loaded from CEEP_ENCRYPTION_KEY when not using static cookie mode.
 	encryptionKey []byte
-
-	// encryptionIV is the fixed 16-byte IV (only used when ivMode is "fixed").
-	encryptionIV []byte
-
-	// ivMode is "random" or "fixed".
-	ivMode string
 
 	// setStaticCookieValue indicates whether to use a fixed cookie value from env
 	// instead of encrypting the header value dynamically.
@@ -165,27 +154,7 @@ func (p *pluginContext) OnPluginStart(pluginConfigurationSize int) types.OnPlugi
 
 	p.encryptionKey = []byte(encryptionKey)
 
-	p.ivMode = "random"
-	if v := gjson.Get(string(data), "iv_mode").Str; v != "" {
-		p.ivMode = v
-	}
-
-	if p.ivMode == "fixed" {
-		encryptionIV := os.Getenv(EnvEncryptionIV)
-		if encryptionIV == "" {
-			proxywasm.LogCriticalf("%s environment variable is required when iv_mode is \"fixed\"", EnvEncryptionIV)
-			return types.OnPluginStartStatusFailed
-		}
-
-		if len(encryptionIV) != 16 {
-			proxywasm.LogCriticalf("%s must be exactly 16 bytes, got %d", EnvEncryptionIV, len(encryptionIV))
-			return types.OnPluginStartStatusFailed
-		}
-
-		p.encryptionIV = []byte(encryptionIV)
-	}
-
-	proxywasm.LogDebugf("plugin configured: cookie_name=%s cookie_domains=%v header_to_encrypt_name=%s iv_mode=%s", p.cookieName, p.cookieDomains, p.headerToEncryptName, p.ivMode)
+	proxywasm.LogDebugf("plugin configured: cookie_name=%s cookie_domains=%v header_to_encrypt_name=%s", p.cookieName, p.cookieDomains, p.headerToEncryptName)
 	return types.OnPluginStartStatusOK
 }
 
@@ -198,12 +167,6 @@ type httpContext struct {
 
 	// encryptionKey is the AES-256 key used to encrypt the email value.
 	encryptionKey []byte
-
-	// encryptionIV is the fixed 16-byte IV (only used when ivMode is "fixed").
-	encryptionIV []byte
-
-	// ivMode is "random" or "fixed".
-	ivMode string
 
 	// setStaticCookieValue indicates whether to use a fixed cookie value from env.
 	setStaticCookieValue bool
@@ -232,8 +195,6 @@ func (p *pluginContext) NewHttpContext(contextID uint32) types.HttpContext {
 	return &httpContext{
 		contextID:            contextID,
 		encryptionKey:        p.encryptionKey,
-		encryptionIV:         p.encryptionIV,
-		ivMode:               p.ivMode,
 		setStaticCookieValue: p.setStaticCookieValue,
 		staticCookieValue:    p.staticCookieValue,
 		cookieName:           p.cookieName,

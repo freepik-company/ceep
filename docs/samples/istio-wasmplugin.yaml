@@ -17,7 +17,7 @@
 #   - "something.example.com"  matches exactly      → Cookie Domain: something.example.com
 #
 # Akamai decryption:
-#   - Algorithm  : AES-256-GCM (use random nonce per cookie; do not use iv_mode: fixed)
+#   - Algorithm  : AES-256-GCM (random 12-byte nonce per cookie, prepended to the value)
 #   - Key        : same raw 32-byte key
 #   - Nonce      : first 12 bytes of the base64-decoded cookie value
 #   - Sealed     : remaining bytes (ciphertext || 16-byte authentication tag)
@@ -57,42 +57,7 @@ spec:
     header_to_encrypt_name: "x-auth-request-email"
 
 ---
-# Option B: Fixed IV. Set iv_mode to "fixed" and provide ENCRYPTION_IV.
-# The IV is NOT included in the cookie output — both sides must share it.
-apiVersion: extensions.istio.io/v1alpha1
-kind: WasmPlugin
-metadata:
-  name: ceep
-  namespace: gateway
-spec:
-  selector:
-    matchLabels:
-      app.kubernetes.io/instance: gateway
-
-  url: oci://ghcr.io/freepik-company/ceep:latest
-  imagePullPolicy: IfNotPresent
-
-  type: HTTP
-  phase: STATS
-
-  vmConfig:
-    env:
-      - name: CEEP_ENCRYPTION_KEY
-        valueFrom: HOST
-      - name: CEEP_ENCRYPTION_IV
-        valueFrom: HOST
-
-  pluginConfig:
-    iv_mode: "fixed"
-    cookie_name: "_extauth_signed_email"
-    cookie_domains:
-      - domain: "*.example.com"
-        wildcard_matches_base: true
-      - domain: "*.example.com"
-      - domain: "example.com"
-    header_to_encrypt_name: "x-auth-request-email"
----
-# Option C: Fixed cookie value. Set set_static_cookie_value to "true" and provide CEEP_STATIC_COOKIE_VALUE.
+# Option B: Fixed cookie value. Set set_static_cookie_value to "true" and provide CEEP_STATIC_COOKIE_VALUE.
 apiVersion: extensions.istio.io/v1alpha1
 kind: WasmPlugin
 metadata:
