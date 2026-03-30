@@ -10,55 +10,37 @@ import (
 	"strings"
 )
 
-// generateRandomIV returns a cryptographically random 16-byte IV.
-func generateRandomIV() ([]byte, error) {
-	iv := make([]byte, aes.BlockSize)
-	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
-		return nil, fmt.Errorf("failed to generate random IV: %w", err)
-	}
-	return iv, nil
-}
-
-// encryptAES256CBC encrypts plaintext using AES-256-CBC with the given IV.
-// The caller is responsible for providing the IV (random or fixed).
-// When prependIV is true the IV is prepended to the ciphertext before base64 encoding.
-func encryptAES256CBC(key, iv []byte, plaintext string, prependIV bool) (string, error) {
+// encryptAES256GCM encrypts plaintext using AES-256-GCM with a random 12-byte nonce.
+//
+// Output format (Akamai-compatible): base64(nonce[12] || ciphertext || tag[16])
+// The 16-byte authentication tag is cryptographically bound to nonce and ciphertext.
+//
+// Akamai side to decrypt:
+//   - Algorithm  : AES-256-GCM
+//   - Key        : the same 32-byte raw key
+//   - Nonce      : first 12 bytes of the base64-decoded cookie value
+//   - Sealed     : remaining bytes (ciphertext concatenated with 16-byte tag, as from Seal/Open)
+func encryptAES256GCM(key []byte, plaintext string) (string, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", fmt.Errorf("failed to create AES cipher: %w", err)
 	}
 
-	padded, err := pkcs7Pad([]byte(plaintext), aes.BlockSize)
+	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return "", fmt.Errorf("failed to pad plaintext: %w", err)
+		return "", fmt.Errorf("failed to create GCM: %w", err)
 	}
 
-	ciphertext := make([]byte, len(padded))
-	mode := cipher.NewCBCEncrypter(block, iv)
-	mode.CryptBlocks(ciphertext, padded)
-
-	if prependIV {
-		return base64.StdEncoding.EncodeToString(append(iv, ciphertext...)), nil
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", fmt.Errorf("failed to generate random nonce: %w", err)
 	}
 
-	return base64.StdEncoding.EncodeToString(ciphertext), nil
-}
+	sealed := gcm.Seal(nil, nonce, []byte(plaintext), nil)
+	buf := append(nonce, sealed...)
 
-// pkcs7Pad applies PKCS#7 padding so the plaintext length is a multiple of blockSize.
-func pkcs7Pad(data []byte, blockSize int) ([]byte, error) {
-	if blockSize <= 0 || blockSize > 255 {
-		return nil, fmt.Errorf("invalid block size %d", blockSize)
-	}
-
-	padLen := blockSize - len(data)%blockSize
-	padded := make([]byte, len(data)+padLen)
-	copy(padded, data)
-
-	for i := len(data); i < len(padded); i++ {
-		padded[i] = byte(padLen)
-	}
-
-	return padded, nil
+	// Standard base64 is valid in cookie values (RFC 6265) and is what Akamai expects.
+	return base64.StdEncoding.EncodeToString(buf), nil
 }
 
 // domainEntry represents a single domain configuration entry.

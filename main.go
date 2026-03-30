@@ -1,5 +1,5 @@
 // This WASM plugin for Envoy is designed to intercept oauth2-proxy responses,
-// read X-Auth-Request-Email header and inject it encrypted (AES-256-CBC) as the
+// read X-Auth-Request-Email header and inject it encrypted (AES-256-GCM) as the
 // _extauth_signed_email cookie so Akamai can use it to bypass rate-limit rules
 // for authenticated users.
 //
@@ -7,10 +7,8 @@
 // injected at runtime by Istio from a Kubernetes Secret (WasmPlugin.vmConfig.env),
 // so the key never appears in any YAML file committed to the repository.
 //
-// Cookie value modes:
-//   - Random IV (default): base64(IV[16 bytes] || AES-256-CBC(email))
-//   - Fixed IV (ENCRYPTION_IV set): base64(AES-256-CBC(email))
-//   - Static value (set_static_cookie_value: true): CEEP_STATIC_COOKIE_VALUE env var used as-is
+// Encrypted cookie format: base64(nonce[12] || AES-256-GCM ciphertext || tag[16])
+// Akamai decrypts using the nonce from the first 12 bytes; GCM Open verifies the tag.
 //
 // Ref: https://github.com/tetratelabs/proxy-wasm-go-sdk/blob/main/examples/http_headers/
 
@@ -275,30 +273,7 @@ func (h *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) typ
 		return types.ActionContinue
 	}
 
-	if h.setStaticCookieValue {
-		h.encryptedHeaderValue = h.staticCookieValue
-		h.authority = cookieDomain
-		return types.ActionContinue
-	}
-
-	var iv []byte
-	var prependIV bool
-
-	switch h.ivMode {
-	case "fixed":
-		iv = h.encryptionIV
-		prependIV = false
-	default:
-		var err error
-		iv, err = generateRandomIV()
-		if err != nil {
-			proxywasm.LogCriticalf("failed to generate IV: %v", err)
-			return types.ActionContinue
-		}
-		prependIV = true
-	}
-
-	encryptedHeaderValue, err := encryptAES256CBC(h.encryptionKey, iv, headerValue, prependIV)
+	encryptedHeaderValue, err := encryptAES256GCM(h.encryptionKey, headerValue)
 	if err != nil {
 		proxywasm.LogCriticalf("failed to encrypt email: %v", err)
 		return types.ActionContinue
@@ -320,7 +295,7 @@ func (h *httpContext) OnHttpResponseHeaders(numHeaders int, endOfStream bool) ty
 		return types.ActionContinue
 	}
 
-	cookieValue := fmt.Sprintf("%s=%s; Path=/; Domain=%s; SameSite=Lax;", h.cookieName, h.encryptedHeaderValue, h.authority)
+	cookieValue := fmt.Sprintf("%s=%s; Path=/; Domain=%s; SameSite=Lax; HttpOnly; Secure", h.cookieName, h.encryptedHeaderValue, h.authority)
 
 	if err := proxywasm.AddHttpResponseHeader("set-cookie", cookieValue); err != nil {
 		proxywasm.LogCriticalf("failed to add Set-Cookie header: %v", err)

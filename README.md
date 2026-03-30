@@ -2,9 +2,8 @@
 
 Envoy WASM plugin that intercepts HTTP requests, reads a configurable header
 (e.g. `x-example` set by someone after a successful authentication),
-encrypts its value with **AES-256-CBC** (or sets a fixed value) and stores the
-result as a `Set-Cookie` header in the response so downstream services
-(e.g. Akamai) can read it.
+encrypts its value with **AES-256-GCM** (AEAD) and stores the result as a `Set-Cookie` header
+in the response so downstream services (e.g. Akamai) can read it.
 
 Built on [`proxy-wasm-go-sdk`](https://github.com/proxy-wasm/proxy-wasm-go-sdk).
 Module: `github.com/freepik-company/ceep`.
@@ -18,9 +17,7 @@ Module: `github.com/freepik-company/ceep`.
 3. If the header is absent or empty, the plugin does nothing and continues.
 4. It checks the request `:authority` header against the configured `cookie_domains` list.
    If the authority is not in the list, the plugin skips and continues.
-5. Depending on the configured mode it either:
-   - Encrypts the header value with AES-256-CBC (random or fixed IV), or
-   - Uses a static cookie value loaded from the `CEEP_STATIC_COOKIE_VALUE` environment variable.
+5. It encrypts the header value with AES-256-GCM (random 12-byte nonce per request).
 6. It injects a `Set-Cookie` header using the request authority as the cookie domain.
 
 ---
@@ -35,47 +32,28 @@ A random 16-byte IV is generated per request and prepended to the ciphertext.
 Only `CEEP_ENCRYPTION_KEY` is required.
 
 ```
-Set-Cookie: <cookie_name>=<base64(IV[16] || ciphertext)>; Path=/; Domain=<domain>; SameSite=Lax;
+Set-Cookie: <cookie_name>=<base64(nonce[12] || AES-256-GCM(header_value))>; Path=/; Domain=<domain>; SameSite=Lax; HttpOnly; Secure
 ```
 
-### Fixed IV
+| Field     | Details                                                                 |
+| --------- | ----------------------------------------------------------------------- |
+| Algorithm | AES-256-GCM (AEAD)                                                      |
+| Key size  | 32 bytes (raw, not base64)                                              |
+| Nonce     | Random 12 bytes, prepended to ciphertext (same layout as the former IV) |
+| Tag       | 16 bytes, appended by GCM and verified on decrypt (forgery fails Open)    |
+| Encoding  | Standard base64 (RFC 4648)                                              |
 
-A shared 16-byte IV is loaded from `CEEP_ENCRYPTION_IV` at startup.
-The IV is **not** included in the output. Set `iv_mode: "fixed"` in `pluginConfig`.
-
-```
-Set-Cookie: <cookie_name>=<base64(ciphertext)>; Path=/; Domain=<domain>; SameSite=Lax;
-```
-
-### Static cookie value
-
-No encryption is performed. The cookie value is taken directly from the
-`CEEP_STATIC_COOKIE_VALUE` environment variable. Set `set_static_cookie_value: true`
-in `pluginConfig`.
-
-```
-Set-Cookie: <cookie_name>=<CEEP_STATIC_COOKIE_VALUE>; Path=/; Domain=<domain>; SameSite=Lax;
-```
-
-### Encryption details (Random IV / Fixed IV modes)
-
-| Field     | Details                                                           |
-| --------- | ----------------------------------------------------------------- |
-| Algorithm | AES-256-CBC                                                       |
-| Key size  | 32 bytes (raw, not base64)                                        |
-| IV        | Random 16 bytes prepended to ciphertext, or fixed 16 bytes shared |
-| Padding   | PKCS#7                                                            |
-| Encoding  | Standard base64 (RFC 4648)                                        |
+On Akamai, configure decryption with a **random nonce per cookie** (do not use `iv_mode: "fixed"`; it breaks semantic security).
 
 ### Decryption pseudocode (e.g. Akamai EdgeWorkers)
 
 Random IV:
 
 ```javascript
-const raw = atob(cookieValue);
-const iv = raw.slice(0, 16);
-const payload = raw.slice(16);
-const value = aes256cbcDecrypt(key, iv, payload);
+const raw = atob(cookieValue); // base64-decode
+const nonce = raw.slice(0, 12);
+const sealed = raw.slice(12); // ciphertext || 16-byte tag
+const value = aes256gcmOpen(key, nonce, sealed); // must verify tag (authentication error on tampering)
 ```
 
 Fixed IV:
